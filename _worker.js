@@ -1680,7 +1680,7 @@ function 生成proxies(wg, masque) {
     for (const protocol of PROTOCOL_ORDER) {
         // 每协议独立展开（序号各自从 1 起）；配置缺失/为空时 expandEndpoints 回退该协议缺省单端点
         expandEndpoints(protocol, masque).forEach((endpoint, index) => {
-            const baseName = `${protocol}-${index + 1}`;
+            const baseName = `🌐 ${protocol}-${index + 1}`;
             const name = uniqueNodeName(used, baseName);
             nodeNames.push(name);
             blocks.push(renderProxy(protocol, wg, masque, endpoint, name));
@@ -1957,7 +1957,7 @@ function 生成Shadowrocket链接(wg, masque) {
 
     for (const protocol of PROTOCOL_ORDER) {
         expandEndpoints(protocol, masque).forEach((endpoint, index) => {
-            const name = uniqueNodeName(used, `${protocol}-${index + 1}`);
+            const name = uniqueNodeName(used, `🌐 ${protocol}-${index + 1}`);
             if (protocol === PROTOCOL_AWG) {
                 links.push(shadowrocketWgLink(wg, endpoint, name));
             } else {
