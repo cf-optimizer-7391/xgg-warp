@@ -72,6 +72,7 @@ const KV_AUTH_FAIL = "auth:fail:";
 // VPN Gate 落地节点池快照：{at, nodes}（详见第 8.2 节）
 // v2：节点命名改为「<CC>住宅/机房-<n>」，旧 key（VPNGate-CC-n 命名）不再读取
 const KV_VPNGATE = "vpngate:pool:v2";
+const KV_COUNTRY = "warp:country:v1";
 
 const COOKIE_NAME = "warp_auth";
 const COOKIE_MAX_AGE = 2592000;          // 30 天
@@ -1672,7 +1673,7 @@ function renderProxy(protocol, wg, masque, endpoint, name) {
  * @returns {{proxies: string, nodeNames: string[]}}
  *          proxies 首字符为 "\n"；nodeNames 顺序与 proxies 中的节点顺序一致。
  */
-function 生成proxies(wg, masque) {
+function 生成proxies(wg, masque, prefix = "🌐") {
     const used = new Set();
     const nodeNames = [];
     const blocks = [];
@@ -1680,7 +1681,7 @@ function 生成proxies(wg, masque) {
     for (const protocol of PROTOCOL_ORDER) {
         // 每协议独立展开（序号各自从 1 起）；配置缺失/为空时 expandEndpoints 回退该协议缺省单端点
         expandEndpoints(protocol, masque).forEach((endpoint, index) => {
-            const baseName = `🌐 ${protocol}-${index + 1}`;
+            const baseName = `${prefix} ${protocol}-${index + 1}`;
             const name = uniqueNodeName(used, baseName);
             nodeNames.push(name);
             blocks.push(renderProxy(protocol, wg, masque, endpoint, name));
@@ -1787,8 +1788,8 @@ function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "",
  *        省略/空数组时「🏠 落地选择」只有 ["🚀 节点选择"]（不套落地），输出为 WARP 节点 + 3 个分组
  * @returns {string} 可被 mihomo 直接加载的完整 YAML（确定性输出，无时间戳）
  */
-function 生成完整配置(wg, masque, vpnGateNodes = []) {
-    const { proxies, nodeNames } = 生成proxies(wg, masque);
+function 生成完整配置(wg, masque, vpnGateNodes = [], prefix = "🌐") {
+    const { proxies, nodeNames } = 生成proxies(wg, masque, prefix);
     const gate = Array.isArray(vpnGateNodes) ? vpnGateNodes : [];
     // 每个落地节点块自带前导 "\n"；用 "\n" 连接后相邻两块之间恰好是 1 个空行
     const vpnGateProxies = gate.map(renderVpnGateProxy).join("\n");
@@ -1951,13 +1952,13 @@ function shadowrocketMasqueLink(dev, endpoint, name, network) {
  * @param {object} masque MASQUE 设备记录（KV warp:masque:v1）
  * @returns {string[]} 链接数组，顺序与 mihomo 订阅里的节点顺序一致
  */
-function 生成Shadowrocket链接(wg, masque) {
+function 生成Shadowrocket链接(wg, masque, prefix = "🌐") {
     const used = new Set();
     const links = [];
 
     for (const protocol of PROTOCOL_ORDER) {
         expandEndpoints(protocol, masque).forEach((endpoint, index) => {
-            const name = uniqueNodeName(used, `🌐 ${protocol}-${index + 1}`);
+            const name = uniqueNodeName(used, `${prefix} ${protocol}-${index + 1}`);
             if (protocol === PROTOCOL_AWG) {
                 links.push(shadowrocketWgLink(wg, endpoint, name));
             } else {
@@ -1977,8 +1978,8 @@ function 生成Shadowrocket链接(wg, masque) {
  * @param {object} masque MASQUE 设备记录
  * @returns {string} Base64 订阅正文（UTF-8 安全）
  */
-function 生成Shadowrocket订阅(wg, masque) {
-    const links = 生成Shadowrocket链接(wg, masque);
+function 生成Shadowrocket订阅(wg, masque, prefix = "🌐") {
+    const links = 生成Shadowrocket链接(wg, masque, prefix);
     if (!links.length) throw new Error("shadowrocket subscription is empty");
     return b64(te.encode(links.join("\n")));
 }
@@ -3047,7 +3048,29 @@ function isShadowrocketUa(ua) {
     return String(ua === null || ua === undefined ? "" : ua).toLowerCase().includes("shadowrocket");
 }
 
-async function handleSub(env, url, ua) {
+function flagFromCountry(code) {
+    const c = String(code || "").toUpperCase();
+    if (!/^[A-Z]{2}$/.test(c) || c === "CN" || c === "XX" || c === "T1") return "";
+    return String.fromCodePoint(0x1F1E6 + c.charCodeAt(0) - 65, 0x1F1E6 + c.charCodeAt(1) - 65);
+}
+async function detectNodePrefix(env, request) {
+    try {
+        const cf = (request && request.cf) || {};
+        const flag = flagFromCountry(cf.country);
+        if (flag && Number(cf.asn) === 13335) {
+            const saved = await kvJson(env, KV_COUNTRY);
+            if (!saved || saved.country !== String(cf.country).toUpperCase()) {
+                await kvPutJson(env, KV_COUNTRY, { country: String(cf.country).toUpperCase(), at: Date.now() });
+            }
+            return flag;
+        }
+        const saved = await kvJson(env, KV_COUNTRY);
+        return flagFromCountry(saved && saved.country) || "🌐";
+    } catch {
+        return "🌐";
+    }
+}
+async function handleSub(env, url, ua, request) {
     if (!env || !env.KV) return subNotFound();
     // 必须先出现非空的 token 参数，才允许读取 KV，避免被爬虫爆破 KV 空间
     if (!url.searchParams.has("token")) return subNotFound();
@@ -3062,16 +3085,17 @@ async function handleSub(env, url, ua) {
 
     // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；其余一律 mihomo YAML
     const shadowrocket = isShadowrocketUa(ua);
+    const prefix = await detectNodePrefix(env, request);
     let body = "";
     try {
         if (shadowrocket) {
             // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存）
-            body = 生成Shadowrocket订阅(wg, masque);
+            body = 生成Shadowrocket订阅(wg, masque, prefix);
         } else {
             // YAML 订阅：同步取 VPN Gate 落地节点池。loadVPNGatePool 永不抛错，
             // 失败 / 空结果时落地节点数组为空，生成的 YAML 里「🏠 落地选择」只剩 ["🚀 节点选择"]。
             const vpnGateNodes = await loadVPNGatePool(env);
-            body = 生成完整配置(wg, masque, vpnGateNodes);
+            body = 生成完整配置(wg, masque, vpnGateNodes, prefix);
         }
     } catch {
         // 凭证损坏同样不给提示，避免暴露内部状态
@@ -3108,7 +3132,7 @@ export default {
             /* ---- 订阅：唯一免鉴权但需要 token ---- */
             if (pathname === "/sub") {
                 if (method !== "GET" && method !== "HEAD") return subNotFound();
-                return await handleSub(env, url, ua);
+                return await handleSub(env, url, ua, request);
             }
 
             /* ---- 登录页 / ---- */
